@@ -406,6 +406,7 @@ function render(list) {
       + loveHate(s)
       + `<div class="go">${s.link?`<a href="${s.link[0]}" target="_blank" rel="noopener">${s.link[1]} \u2192</a>`:'<span class="nolink">Find it on ukcampsite.co.uk / the club sites</span>'}</div>`
       + `<div class="row" style="margin-top:6px;"><button class="chip ${isShortlisted(s.name) ? 'toggle-on' : ''}" onclick="toggleShortlist('${s.name.replace(/'/g, "\\'")}')">${isShortlisted(s.name) ? '★ Shortlisted' : '☆ Shortlist'}</button></div>`
+      + `<div class="wsr-slot" data-name="${s.name.replace(/"/g,'&quot;')}"></div>`
       + `</div></div>`;
   });
   if (!list.length) html += `<div class="panel"><h2>No pitches in range</h2><p style="color:var(--muted)">Try widening the drive time or distance — or ease off the filters.</p></div>`;
@@ -426,5 +427,210 @@ function render(list) {
   }
 }
 </script>
+<!-- ════════════════════════════════════════════════════════════════════
+     WS-REVIEWS MODULE — visited-site reviews, shared across all Wild
+     Skies sites via the wildskies-votes Worker (/api/reviews).
+     PORTABLE: to move this into a redesigned page, lift everything
+     between MODULE START and MODULE END unchanged, and give each
+     campsite card one slot element:
+       <div class="wsr-slot" data-name="Campsite Name"></div>
+     The module finds slots itself (MutationObserver), fetches reviews,
+     renders them, and handles the form, editing and deleting.
+     Writes need the group password: the module prompts for it and
+     keeps it in sessionStorage only; it is checked server-side and
+     never appears in page code.
+     ════════════════════════════════════════════════════════════════════ -->
+<!-- WS-REVIEWS MODULE START -->
+<style>
+.wsr-slot{margin-top:10px;border-top:1px dashed rgba(150,150,150,.5);padding-top:9px;font-size:14px;line-height:1.45}
+.wsr-head{font-weight:700;font-size:13px;letter-spacing:.04em;text-transform:uppercase;opacity:.85;margin-bottom:5px}
+.wsr-item{margin:0 0 8px}
+.wsr-stars{color:#e8a33d;letter-spacing:2px;font-size:15px}
+.wsr-meta{opacity:.75;font-size:12.5px}
+.wsr-note{display:block;margin-top:1px}
+.wsr-btn{font:inherit;font-size:13px;background:transparent;color:inherit;border:1px solid rgba(150,150,150,.7);border-radius:999px;padding:6px 13px;cursor:pointer;min-height:34px}
+.wsr-btn:hover{border-color:#e8a33d;color:#e8a33d}
+.wsr-mini{font:inherit;font-size:12px;background:none;border:none;color:inherit;opacity:.75;cursor:pointer;text-decoration:underline;padding:2px 4px}
+.wsr-form{margin-top:8px;border:1px solid rgba(150,150,150,.45);border-radius:10px;padding:10px 12px}
+.wsr-form label{display:block;font-size:12.5px;font-weight:600;margin:8px 0 3px}
+.wsr-form label:first-child{margin-top:0}
+.wsr-form input[type="text"],.wsr-form input[type="date"],.wsr-form textarea{font:inherit;font-size:14px;width:100%;box-sizing:border-box;padding:8px;border-radius:8px;border:1px solid rgba(150,150,150,.6);background:transparent;color:inherit}
+.wsr-form textarea{min-height:56px;resize:vertical}
+.wsr-picker{display:flex;gap:2px}
+.wsr-picker button{font-size:26px;line-height:1;background:none;border:none;cursor:pointer;color:rgba(150,150,150,.55);padding:2px 3px;min-width:36px;min-height:36px}
+.wsr-picker button.on{color:#e8a33d}
+.wsr-row{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap}
+.wsr-err{color:#d9534f;font-size:13px}
+</style>
+<script>
+(function(){
+'use strict';
+var WSR_API='https://wildskies-votes.wildskies-votes.workers.dev';
+var byKey={}, loaded=false, loadFailed=false;
+var MONTHS=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+
+function keyFor(name){
+  return String(name||'').toLowerCase().replace(/&/g,' and ')
+    .replace(/[^a-z0-9]+/g,' ').trim().replace(/\s+/g,' ');
+}
+function esc(t){return String(t==null?'':t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function starsHtml(n){var s='';for(var i=1;i<=5;i++)s+=(i<=n?'\u2605':'\u2606');return s;}
+function fmtDate(d){var p=String(d||'').split('-');if(p.length!==3)return esc(d);return (+p[2])+' '+MONTHS[(+p[1])-1]+' '+p[0];}
+function today(){return new Date().toLocaleDateString('en-CA');}
+function mine(){try{return JSON.parse(localStorage.getItem('wsr_mine_v1')||'[]');}catch(e){return[];}}
+function markMine(id){var m=mine();if(m.indexOf(id)<0){m.push(id);try{localStorage.setItem('wsr_mine_v1',JSON.stringify(m));}catch(e){}}}
+function unmarkMine(id){var m=mine().filter(function(x){return x!==id;});try{localStorage.setItem('wsr_mine_v1',JSON.stringify(m));}catch(e){}}
+function getPw(force){
+  var pw=null;
+  try{pw=sessionStorage.getItem('wsr_pw');}catch(e){}
+  if(!pw||force){
+    pw=window.prompt('Group password (ask Ian) \u2014 needed to save a review:');
+    if(pw){try{sessionStorage.setItem('wsr_pw',pw);}catch(e){}}
+  }
+  return pw;
+}
+
+function fetchAll(){
+  return fetch(WSR_API+'/api/reviews').then(function(r){return r.json();}).then(function(j){
+    byKey={}; loaded=true; loadFailed=false;
+    (j.reviews||[]).forEach(function(rv){(byKey[rv.key]=byKey[rv.key]||[]).push(rv);});
+    Object.keys(byKey).forEach(function(k){byKey[k].sort(function(a,b){return a.date<b.date?1:-1;});});
+  }).catch(function(){loadFailed=true;});
+}
+
+function formHtml(slot){
+  var editId=slot.getAttribute('data-wsr-edit')||'';
+  var rv=null;
+  if(editId){var list=byKey[slot._wsrKey]||[];for(var i=0;i<list.length;i++)if(list[i].id===editId)rv=list[i];}
+  var stars=rv?rv.stars:0;
+  var reviewer=rv?rv.reviewer:(function(){try{return localStorage.getItem('wsr_reviewer')||'Ian & Hattie';}catch(e){return 'Ian & Hattie';}})();
+  var picker='';for(var v=1;v<=5;v++)picker+='<button type="button" data-wsr-star="'+v+'" class="'+(v<=stars?'on':'')+'" aria-label="'+v+' stars">\u2605</button>';
+  return '<form class="wsr-form" data-wsr-stars="'+stars+'">'
+    +'<label>Your rating</label><div class="wsr-picker">'+picker+'</div>'
+    +'<label>Date visited</label><input type="date" name="date" value="'+esc(rv?rv.date:today())+'" required>'
+    +'<label>Your note</label><textarea name="note" maxlength="600" placeholder="What was it like?">'+esc(rv?rv.note:'')+'</textarea>'
+    +'<label>Your name</label><input type="text" name="reviewer" maxlength="40" value="'+esc(reviewer)+'" required>'
+    +'<div class="wsr-row"><button type="submit" class="wsr-btn">'+(editId?'Save changes':'Save review')+'</button>'
+    +'<button type="button" class="wsr-btn" data-wsr-cancel="1">Cancel</button>'
+    +'<span class="wsr-err"></span></div></form>';
+}
+
+function renderSlot(slot){
+  var key=slot._wsrKey;
+  var list=byKey[key]||[];
+  var myIds=mine();
+  var html='';
+  if(list.length){
+    html+='<div class="wsr-head">\u2713 Visited \u2014 our review'+(list.length>1?'s':'')+'</div>';
+    list.forEach(function(rv){
+      html+='<p class="wsr-item"><span class="wsr-stars">'+starsHtml(rv.stars)+'</span> '
+        +'<span class="wsr-meta">'+esc(rv.reviewer)+' \u00b7 '+fmtDate(rv.date)+'</span>'
+        +(rv.note?'<span class="wsr-note">'+esc(rv.note)+'</span>':'')
+        +(myIds.indexOf(rv.id)>=0
+          ?' <button type="button" class="wsr-mini" data-wsr-edit-btn="'+esc(rv.id)+'">Edit</button>'
+           +'<button type="button" class="wsr-mini" data-wsr-del-btn="'+esc(rv.id)+'">Delete</button>'
+          :'')
+        +'</p>';
+    });
+  }
+  if(slot.getAttribute('data-wsr-form')==='1'){
+    html+=formHtml(slot);
+  }else{
+    html+='<button type="button" class="wsr-btn" data-wsr-add="1">\u270e '+(list.length?'Add another visit':'Visited? Leave a review')+'</button>';
+  }
+  if(loadFailed&&!list.length)html+='<div class="wsr-meta" style="margin-top:4px">Reviews could not load just now.</div>';
+  slot.innerHTML=html;
+}
+function renderAll(){document.querySelectorAll('.wsr-slot').forEach(function(s){if(s._wsrKey)renderSlot(s);});}
+
+function initSlot(slot){
+  if(slot._wsrKey)return;
+  slot._wsrKey=keyFor(slot.getAttribute('data-name')||'');
+  renderSlot(slot);
+}
+
+document.addEventListener('click',function(e){
+  var t=e.target;
+  var slot=t.closest?t.closest('.wsr-slot'):null;
+  if(!slot)return;
+  var starBtn=t.closest('[data-wsr-star]');
+  if(starBtn){
+    var form=starBtn.closest('form');var val=+starBtn.getAttribute('data-wsr-star');
+    form.setAttribute('data-wsr-stars',String(val));
+    form.querySelectorAll('[data-wsr-star]').forEach(function(b){b.classList.toggle('on',+b.getAttribute('data-wsr-star')<=val);});
+    return;
+  }
+  if(t.closest('[data-wsr-add]')){slot.setAttribute('data-wsr-form','1');slot.removeAttribute('data-wsr-edit');renderSlot(slot);return;}
+  if(t.closest('[data-wsr-cancel]')){slot.removeAttribute('data-wsr-form');slot.removeAttribute('data-wsr-edit');renderSlot(slot);return;}
+  var eb=t.closest('[data-wsr-edit-btn]');
+  if(eb){slot.setAttribute('data-wsr-form','1');slot.setAttribute('data-wsr-edit',eb.getAttribute('data-wsr-edit-btn'));renderSlot(slot);return;}
+  var db=t.closest('[data-wsr-del-btn]');
+  if(db){
+    var id=db.getAttribute('data-wsr-del-btn');
+    if(!window.confirm('Delete this review?'))return;
+    var pw=getPw(false);if(!pw)return;
+    fetch(WSR_API+'/api/reviews/delete',{method:'POST',headers:{'Content-Type':'application/json','x-password':pw},body:JSON.stringify({id:id})})
+      .then(function(r){
+        if(r.status===401){try{sessionStorage.removeItem('wsr_pw');}catch(e){}window.alert('Wrong password \u2014 review not deleted.');return null;}
+        return r.json();
+      })
+      .then(function(j){if(j&&j.ok){unmarkMine(id);fetchAll().then(renderAll);}})
+      .catch(function(){window.alert('Could not delete just now \u2014 check your connection.');});
+    return;
+  }
+});
+
+document.addEventListener('submit',function(e){
+  var form=e.target;
+  if(!form.classList||!form.classList.contains('wsr-form'))return;
+  e.preventDefault();
+  var slot=form.closest('.wsr-slot');
+  var err=form.querySelector('.wsr-err');
+  var stars=+form.getAttribute('data-wsr-stars')||0;
+  if(!stars){err.textContent='Tap the stars to rate it first.';return;}
+  var editId=slot.getAttribute('data-wsr-edit')||'';
+  var body={
+    key:slot._wsrKey,
+    name:slot.getAttribute('data-name')||'',
+    stars:stars,
+    date:form.elements['date'].value,
+    note:form.elements['note'].value.trim(),
+    reviewer:form.elements['reviewer'].value.trim()
+  };
+  if(editId)body.id=editId;
+  if(!body.date||!body.reviewer){err.textContent='Date and name are needed.';return;}
+  var pw=getPw(false);if(!pw){err.textContent='Password needed to save.';return;}
+  try{localStorage.setItem('wsr_reviewer',body.reviewer);}catch(e2){}
+  err.textContent='Saving\u2026';
+  fetch(WSR_API+'/api/reviews',{method:'POST',headers:{'Content-Type':'application/json','x-password':pw},body:JSON.stringify(body)})
+    .then(function(r){
+      if(r.status===401){try{sessionStorage.removeItem('wsr_pw');}catch(e3){}err.textContent='Wrong password \u2014 tap Save to try again.';return null;}
+      return r.json();
+    })
+    .then(function(j){
+      if(!j)return;
+      if(!j.ok){err.textContent='Could not save: '+(j.error||'error');return;}
+      markMine(j.review.id);
+      slot.removeAttribute('data-wsr-form');slot.removeAttribute('data-wsr-edit');
+      fetchAll().then(renderAll);
+    })
+    .catch(function(){err.textContent='Could not save \u2014 check your connection.';});
+});
+
+function scan(){document.querySelectorAll('.wsr-slot').forEach(initSlot);}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',function(){scan();fetchAll().then(renderAll);});
+else{scan();fetchAll().then(renderAll);}
+if(window.MutationObserver){
+  var pending=false;
+  new MutationObserver(function(){
+    if(pending)return;pending=true;
+    setTimeout(function(){pending=false;scan();},60);
+  }).observe(document.documentElement,{childList:true,subtree:true});
+}
+window.WSR={refresh:function(){fetchAll().then(renderAll);},keyFor:keyFor};
+})();
+</script>
+<!-- WS-REVIEWS MODULE END -->
+
 </body>
 </html>
